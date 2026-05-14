@@ -347,6 +347,8 @@ class BucketManager:
             post["last_modified_by"] = str(kwargs["last_modified_by"])
         if "last_modified_at" in kwargs:
             post["last_modified_at"] = str(kwargs["last_modified_at"])
+        if "content_hash" in kwargs:
+            post["content_hash"] = str(kwargs["content_hash"])
 
         # --- Auto-refresh activation time / 自动刷新激活时间 ---
         post["last_active"] = now_iso()
