@@ -43,6 +43,7 @@ import secrets
 import time
 import json as _json_lib
 import httpx
+from datetime import datetime
 
 
 # --- Ensure same-directory modules can be imported ---
@@ -55,8 +56,9 @@ from bucket_manager import BucketManager
 from dehydrator import Dehydrator
 from decay_engine import DecayEngine
 from embedding_engine import EmbeddingEngine
+from graph_engine import GraphEngine
 from import_memory import ImportEngine
-from utils import load_config, setup_logging, strip_wikilinks, count_tokens_approx
+from utils import load_config, setup_logging, strip_wikilinks, count_tokens_approx, now_iso
 
 # --- Load config & init logging / 加载配置 & 初始化日志 ---
 config = load_config()
@@ -101,7 +103,11 @@ embedding_engine = EmbeddingEngine(config)            # Embedding engine first (
 bucket_mgr = BucketManager(config, embedding_engine=embedding_engine)  # Bucket manager / 记忆桶管理器
 dehydrator = Dehydrator(config)                      # Dehydrator / 脱水器
 decay_engine = DecayEngine(config, bucket_mgr)       # Decay engine / 衰减引擎
+graph_engine = GraphEngine(config)                   # Graph engine (Hebbian associations) / 联想图引擎
 import_engine = ImportEngine(config, bucket_mgr, dehydrator, embedding_engine)  # Import engine / 导入引擎
+
+# --- Session tracking for OMBRE_RULES injection / 规则注入会话追踪 ---
+_rules_injected = False  # reset on every server restart
 
 # --- Create MCP server instance / 创建 MCP 服务器实例 ---
 # host="0.0.0.0" so Docker container's SSE is externally reachable
@@ -426,6 +432,13 @@ async def _merge_or_create(
     valence: float,
     arousal: float,
     name: str = "",
+    layer: str = "event",
+    treasured: bool = False,
+    context: str = "",
+    card: dict = None,
+    expires_at: str = "",
+    memory_type: str = "",
+    backdated: str = "",
 ) -> tuple[str, bool]:
     """
     Check if a similar bucket exists for merging; merge if so, create if not.
@@ -476,6 +489,13 @@ async def _merge_or_create(
         valence=valence,
         arousal=arousal,
         name=name or None,
+        layer=layer,
+        treasured=treasured,
+        context=context,
+        card=card or {},
+        expires_at=expires_at,
+        memory_type=memory_type,
+        backdated=backdated,
     )
     # --- Generate embedding for new bucket ---
     try:
@@ -501,13 +521,28 @@ async def breath(
     domain: str = "",
     valence: float = -1,
     arousal: float = -1,
-    max_results: int = 20,
+    max_results: int = 8,
     importance_min: int = -1,
+    mood: str = "neutral",
+    include_original: bool = False,
+    layer: str = "",
 ) -> str:
-    """检索/浮现记忆。不传query或传空=自动浮现,有query=关键词检索。max_tokens控制返回总token上限(默认10000)。domain逗号分隔,valence/arousal 0~1(-1忽略)。max_results控制返回数量上限(默认20,最大50)。importance_min>=1时按重要度批量拉取(不走语义搜索,按importance降序返回最多20条)。"""
+    """检索/浮现记忆。无query=自动浮现(anchor常驻+高权重未解决);有query=关键词检索。mood=negative时只推pinned+treasured。layer='letter'只在信层检索。include_original=True附带原文。max_results上限8条(动态截断)。importance_min>=1按重要度批量拉取。"""
     await decay_engine.ensure_started()
-    max_results = min(max_results, 50)
+    max_results = min(max_results, 8)   # hard cap at 8 for surfacing mode
     max_tokens = min(max_tokens, 20000)
+
+    # --- OMBRE_RULES injection: first breath per server process ---
+    global _rules_injected
+    rules_prefix = ""
+    if not _rules_injected:
+        _rules_injected = True
+        try:
+            rules_path = os.path.join(os.path.dirname(__file__), "OMBRE_RULES.md")
+            with open(rules_path, "r", encoding="utf-8") as _rf:
+                rules_prefix = "=== OMBRE RULES ===\n" + _rf.read() + "\n=== END RULES ===\n\n"
+        except Exception:
+            pass
 
     # --- importance_min mode: bulk fetch by importance threshold ---
     # --- 重要度批量拉取模式：跳过语义搜索，按 importance 降序返回 ---
@@ -550,13 +585,29 @@ async def breath(
             all_buckets = await bucket_mgr.list_all(include_archive=False)
         except Exception as e:
             logger.error(f"Failed to list buckets for surfacing / 浮现列桶失败: {e}")
-            return "记忆系统暂时无法访问。"
+            return rules_prefix + "记忆系统暂时无法访问。"
+
+        # --- Anchor layer: always surface first, not scored ---
+        # --- anchor 层：常驻加载，不参与评分，始终排在最前面 ---
+        anchor_buckets = [
+            b for b in all_buckets
+            if b["metadata"].get("layer") == "anchor"
+        ]
+        anchor_results = []
+        for b in anchor_buckets:
+            try:
+                clean_meta = {k: v for k, v in b["metadata"].items() if k != "tags"}
+                summary = await dehydrator.dehydrate(strip_wikilinks(b["content"]), clean_meta)
+                anchor_results.append(f"⚓ [锚定层] [bucket_id:{b['id']}] {summary}")
+            except Exception as e:
+                logger.warning(f"Failed to dehydrate anchor bucket: {e}")
 
         # --- Pinned/protected buckets: always surface as core principles ---
         # --- 钉选桶：作为核心准则，始终浮现 ---
         pinned_buckets = [
             b for b in all_buckets
-            if b["metadata"].get("pinned") or b["metadata"].get("protected")
+            if (b["metadata"].get("pinned") or b["metadata"].get("protected"))
+            and b["metadata"].get("layer") != "anchor"
         ]
         pinned_results = []
         for b in pinned_buckets:
@@ -568,19 +619,50 @@ async def breath(
                 logger.warning(f"Failed to dehydrate pinned bucket / 钉选桶脱水失败: {e}")
                 continue
 
-        # --- Unresolved buckets: surface top N by weight ---
-        # --- 未解决桶：按权重浮现前 N 条 ---
+        # --- mood=negative: only push pinned + treasured (if atmosphere fits) ---
+        # --- mood=negative: 只推 pinned + treasured，不推普通任务类记忆 ---
+        if mood == "negative":
+            treasured_only = [
+                b for b in all_buckets
+                if b["metadata"].get("treasured", False)
+                and not b["metadata"].get("pinned", False)
+                and not b["metadata"].get("protected", False)
+                and b["metadata"].get("layer") not in ("anchor", "letter")
+            ]
+            treasured_results = []
+            for b in treasured_only[:3]:
+                try:
+                    clean_meta = {k: v for k, v in b["metadata"].items() if k != "tags"}
+                    summary = await dehydrator.dehydrate(strip_wikilinks(b["content"]), clean_meta)
+                    treasured_results.append(f"💎 [珍藏] [bucket_id:{b['id']}] {summary}")
+                except Exception:
+                    continue
+            parts = []
+            if anchor_results:
+                parts.append("=== 锚定层 ===\n" + "\n---\n".join(anchor_results))
+            if pinned_results:
+                parts.append("=== 核心准则 ===\n" + "\n---\n".join(pinned_results))
+            if treasured_results:
+                parts.append("=== 珍藏（氛围合适时引用）===\n" + "\n---\n".join(treasured_results))
+            if not parts:
+                return rules_prefix + "权重池平静，没有需要处理的记忆。"
+            return rules_prefix + "\n\n".join(parts)
+
+        # --- Unresolved buckets: exclude anchor/letter/treasured from scoring pool ---
+        # --- 未解决桶：anchor/letter/treasured 不进评分池 ---
         unresolved = [
             b for b in all_buckets
             if not b["metadata"].get("resolved", False)
             and b["metadata"].get("type") not in ("permanent", "feel")
             and not b["metadata"].get("pinned", False)
             and not b["metadata"].get("protected", False)
+            and b["metadata"].get("layer") not in ("anchor", "letter")
+            and not b["metadata"].get("treasured", False)
         ]
 
         logger.info(
             f"Breath surfacing: {len(all_buckets)} total, "
-            f"{len(pinned_buckets)} pinned, {len(unresolved)} unresolved"
+            f"{len(anchor_buckets)} anchor, {len(pinned_buckets)} pinned, {len(unresolved)} unresolved"
         )
 
         scored = sorted(
@@ -590,41 +672,38 @@ async def breath(
         )
 
         if scored:
-            top_scores = [(b["metadata"].get("name", b["id"]), decay_engine.calculate_score(b["metadata"])) for b in scored[:5]]
+            top_scores = [
+                (b["metadata"].get("name", b["id"]), decay_engine.calculate_score(b["metadata"]))
+                for b in scored[:5]
+            ]
             logger.info(f"Top unresolved scores: {top_scores}")
 
         # --- Cold-start detection: never-seen important buckets surface first ---
-        # --- 冷启动检测：从未被访问过且重要度>=8的桶优先插入最前面（最多2个）---
         cold_start = [
             b for b in unresolved
             if int(b["metadata"].get("activation_count", 0)) == 0
             and int(b["metadata"].get("importance", 0)) >= 8
         ][:2]
         cold_start_ids = {b["id"] for b in cold_start}
-        # Merge: cold_start first, then scored (excluding duplicates)
         scored_deduped = [b for b in scored if b["id"] not in cold_start_ids]
         scored_with_cold = cold_start + scored_deduped
 
-        # --- Token-budgeted surfacing with diversity + hard cap ---
-        # --- 按 token 预算浮现，带多样性 + 硬上限 ---
-        # Top-1 always surfaces; rest sampled from top-20 for diversity
-        token_budget = max_tokens
-        for r in pinned_results:
-            token_budget -= count_tokens_approx(r)
+        # --- Dynamic cliff truncation: stop when score drops sharply (> 2.0 gap) ---
+        # --- 动态断崖截断：相邻分数差 > 2.0 时停止，最多 8 条 ---
+        CLIFF_THRESHOLD = 2.0
+        candidates: list = []
+        prev_score: float | None = None
+        for b in scored_with_cold[:max_results]:
+            curr_score = decay_engine.calculate_score(b["metadata"])
+            if prev_score is not None and (prev_score - curr_score) > CLIFF_THRESHOLD:
+                break
+            candidates.append(b)
+            prev_score = curr_score
 
-        candidates = list(scored_with_cold)
-        if len(candidates) > 1:
-            # Cold-start buckets stay at front; shuffle rest from top-20
-            n_cold = len(cold_start)
-            non_cold = candidates[n_cold:]
-            if len(non_cold) > 1:
-                top1 = [non_cold[0]]
-                pool = non_cold[1:min(20, len(non_cold))]
-                random.shuffle(pool)
-                non_cold = top1 + pool + non_cold[min(20, len(non_cold)):]
-            candidates = cold_start + non_cold
-        # Hard cap: never surface more than max_results buckets
-        candidates = candidates[:max_results]
+        # --- Token-budgeted surfacing ---
+        token_budget = max_tokens
+        for r in anchor_results + pinned_results:
+            token_budget -= count_tokens_approx(r)
 
         dynamic_results = []
         for b in candidates:
@@ -636,23 +715,112 @@ async def breath(
                 summary_tokens = count_tokens_approx(summary)
                 if summary_tokens > token_budget:
                     break
-                # NOTE: no touch() here — surfacing should NOT reset decay timer
+                orig_suffix = ""
+                if include_original and b["metadata"].get("context"):
+                    orig_suffix = f"\n[原文] {b['metadata']['context']}"
                 score = decay_engine.calculate_score(b["metadata"])
-                dynamic_results.append(f"[权重:{score:.2f}] [bucket_id:{b['id']}] {summary}")
+                # Mark if recently modified by the other party
+                mod_note = ""
+                last_mod_by = b["metadata"].get("last_modified_by", "")
+                last_mod_at = b["metadata"].get("last_modified_at", "")
+                if last_mod_by and last_mod_at:
+                    try:
+                        from datetime import timedelta as _td
+                        mod_dt = datetime.fromisoformat(str(last_mod_at))
+                        if (datetime.now() - mod_dt) < _td(days=7):
+                            if last_mod_by == "yully":
+                                mod_note = " [近期由 yully 修改]"
+                            elif last_mod_by == "claude":
+                                mod_note = " [近期由 claude 修改]"
+                    except Exception:
+                        pass
+                dynamic_results.append(
+                    f"[权重:{score:.2f}] [bucket_id:{b['id']}]{mod_note} {summary}{orig_suffix}"
+                )
                 token_budget -= summary_tokens
             except Exception as e:
                 logger.warning(f"Failed to dehydrate surfaced bucket / 浮现脱水失败: {e}")
                 continue
 
-        if not pinned_results and not dynamic_results:
-            return "权重池平静，没有需要处理的记忆。"
+        # --- Hebbian: build edges among co-surfaced buckets ---
+        surfaced_ids = [b["id"] for b in candidates if not b["metadata"].get("pinned")]
+        if len(surfaced_ids) >= 2:
+            try:
+                pairs = [
+                    (surfaced_ids[i], surfaced_ids[j])
+                    for i in range(len(surfaced_ids))
+                    for j in range(i + 1, len(surfaced_ids))
+                ]
+                graph_engine.connect_batch(pairs, weight=0.2, edge_type="hebbian")
+            except Exception as e:
+                logger.warning(f"Hebbian edge build failed: {e}")
+
+        # --- Association recall: fetch strong neighbors for top surfaced buckets ---
+        association_results = []
+        if surfaced_ids:
+            try:
+                seen_ids = set(surfaced_ids)
+                for bid in surfaced_ids[:3]:
+                    neighbors = graph_engine.get_neighbors(bid, min_weight=1.5, limit=2)
+                    for neighbor_id, weight in neighbors:
+                        if neighbor_id in seen_ids:
+                            continue
+                        nb = await bucket_mgr.get(neighbor_id)
+                        if nb and not nb["metadata"].get("resolved", False):
+                            seen_ids.add(neighbor_id)
+                            try:
+                                clean_meta = {k: v for k, v in nb["metadata"].items() if k != "tags"}
+                                summary = await dehydrator.dehydrate(
+                                    strip_wikilinks(nb["content"]), clean_meta
+                                )
+                                association_results.append(
+                                    f"[联想:{weight:.1f}] [bucket_id:{neighbor_id}] {summary}"
+                                )
+                            except Exception:
+                                pass
+            except Exception as e:
+                logger.warning(f"Association recall failed: {e}")
+
+        if not anchor_results and not pinned_results and not dynamic_results:
+            return rules_prefix + "权重池平静，没有需要处理的记忆。"
 
         parts = []
+        if anchor_results:
+            parts.append("=== 锚定层 ===\n" + "\n---\n".join(anchor_results))
         if pinned_results:
             parts.append("=== 核心准则 ===\n" + "\n---\n".join(pinned_results))
         if dynamic_results:
             parts.append("=== 浮现记忆 ===\n" + "\n---\n".join(dynamic_results))
-        return "\n\n".join(parts)
+        if association_results:
+            parts.append("=== 联想浮现 ===\n" + "\n---\n".join(association_results))
+        return rules_prefix + "\n\n".join(parts)
+
+    # --- Letter layer retrieval: layer="letter" only searches letter layer ---
+    # --- 信层检索：layer="letter" 只在信层搜索 ---
+    if layer.strip().lower() == "letter":
+        try:
+            all_buckets = await bucket_mgr.list_all(include_archive=False)
+            letters = [
+                b for b in all_buckets
+                if b["metadata"].get("layer") == "letter"
+            ]
+            letters.sort(key=lambda b: b["metadata"].get("created", ""), reverse=True)
+            if not letters:
+                return rules_prefix + "信层还没有任何信。"
+            results = []
+            for lt in letters:
+                meta = lt["metadata"]
+                author = meta.get("author", "claude")
+                created = meta.get("created", "")
+                content_preview = strip_wikilinks(lt["content"])
+                if not query.strip() or query.strip().lower() in content_preview.lower():
+                    results.append(f"[{created}] [作者:{author}] [bucket_id:{lt['id']}]\n{content_preview}")
+                if count_tokens_approx("\n---\n".join(results)) > max_tokens:
+                    break
+            return rules_prefix + ("=== 信层 ===\n" + "\n---\n".join(results) if results else "未找到相关信件。")
+        except Exception as e:
+            logger.error(f"Letter retrieval failed: {e}")
+            return rules_prefix + "读取信层失败。"
 
     # --- Feel retrieval: domain="feel" is a special channel ---
     # --- Feel 检索：domain="feel" 是独立入口 ---
@@ -673,7 +841,7 @@ async def breath(
             return "=== 你留下的 feel ===\n" + "\n---\n".join(results)
         except Exception as e:
             logger.error(f"Feel retrieval failed: {e}")
-            return "读取 feel 失败。"
+            return rules_prefix + "读取 feel 失败。"
 
     # --- With args: search mode (keyword + vector dual channel) ---
     # --- 有参数：检索模式（关键词 + 向量双通道）---
@@ -691,7 +859,7 @@ async def breath(
         )
     except Exception as e:
         logger.error(f"Search failed / 检索失败: {e}")
-        return "检索过程出错，请稍后重试。"
+        return rules_prefix + "检索过程出错，请稍后重试。"
 
     # --- Exclude pinned/protected from search results (they surface in surfacing mode) ---
     # --- 搜索模式排除钉选桶（它们在浮现模式中始终可见）---
@@ -730,11 +898,14 @@ async def breath(
             summary_tokens = count_tokens_approx(summary)
             if token_used + summary_tokens > max_tokens:
                 break
-            await bucket_mgr.touch(bucket["id"])
+            # NOTE: touch() NOT called here — only trace(cited=True) triggers activation
+            orig_suffix = ""
+            if include_original and bucket["metadata"].get("context"):
+                orig_suffix = f"\n[原文] {bucket['metadata']['context']}"
             if bucket.get("vector_match"):
-                summary = f"[语义关联] [bucket_id:{bucket['id']}] {summary}"
+                summary = f"[语义关联] [bucket_id:{bucket['id']}] {summary}{orig_suffix}"
             else:
-                summary = f"[bucket_id:{bucket['id']}] {summary}"
+                summary = f"[bucket_id:{bucket['id']}] {summary}{orig_suffix}"
             results.append(summary)
             token_used += summary_tokens
         except Exception as e:
@@ -765,11 +936,11 @@ async def breath(
 
     if not results:
         await _fire_webhook("breath", {"mode": "empty", "matches": 0})
-        return "未找到相关记忆。"
+        return rules_prefix + "未找到相关记忆。"
 
     final_text = "\n---\n".join(results)
     await _fire_webhook("breath", {"mode": "ok", "matches": len(matches), "chars": len(final_text)})
-    return final_text
+    return rules_prefix + final_text
 
 
 # =============================================================
@@ -780,13 +951,20 @@ async def breath(
 async def hold(
     content: str,
     tags: str = "",
-    importance: int = 5,
+    importance: int = 4,
     pinned: bool = False,
     feel: bool = False,
-    source_bucket: str = "",    valence: float = -1,
+    source_bucket: str = "",
+    valence: float = -1,
     arousal: float = -1,
+    treasured: bool = False,
+    layer: str = "event",
+    expires_at: str = "",
+    backdated: str = "",
+    memory_type: str = "",
+    context: str = "",
 ) -> str:
-    """存储单条记忆,自动打标+合并。tags逗号分隔,importance 1-10。pinned=True创建永久钉选桶。feel=True存储你的第一人称感受(不参与普通浮现)。source_bucket=被消化的记忆桶ID(feel模式下,标记源记忆为已消化)。"""
+    """存储单条记忆,自动打标+合并。importance默认4(1-10,对应5天~永久)。layer=anchor/event/relation/letter。treasured=True珍藏(不自动归档,不主动浮现)。expires_at=ISO日期(时效性记忆)。backdated=补录旧记忆的实际发生时间。memory_type=decision/event/discovery/preference/pattern。context=原文(长内容才存)。"""
     await decay_engine.ensure_started()
 
     # --- Input validation / 输入校验 ---
@@ -864,6 +1042,9 @@ async def hold(
             name=suggested_name or None,
             bucket_type="permanent",
             pinned=True,
+            layer=layer,
+            context=context,
+            memory_type=memory_type,
         )
         try:
             await embedding_engine.generate_and_store(bucket_id, content)
@@ -880,10 +1061,18 @@ async def hold(
         valence=final_valence,
         arousal=final_arousal,
         name=suggested_name,
+        layer=layer,
+        treasured=treasured,
+        context=context,
+        expires_at=expires_at,
+        memory_type=memory_type,
+        backdated=backdated,
     )
 
     action = "合并→" if is_merged else "新建→"
-    return f"{action}{result_name} {','.join(domain)}"
+    layer_tag = f" [{layer}]" if layer and layer != "event" else ""
+    treasured_tag = " 💎" if treasured else ""
+    return f"{action}{result_name} {','.join(domain)}{layer_tag}{treasured_tag}"
 
 
 # =============================================================
@@ -989,8 +1178,14 @@ async def trace(
     digested: int = -1,
     content: str = "",
     delete: bool = False,
+    cited: bool = False,
+    treasured: int = -1,
+    modified_by: str = "",
+    add_to_conflict_history: bool = False,
+    expires_at: str = "",
+    memory_type: str = "",
 ) -> str:
-    """修改记忆元数据或内容。resolved=1沉底/0激活,pinned=1钉选/0取消,digested=1隐藏(保留但不浮现)/0取消隐藏,content=替换桶正文,delete=True删除。只传需改的,-1或空=不改。"""
+    """修改记忆元数据或内容。cited=True触发激活计数+1(实际引用时用)。treasured=1珍藏/0取消。modified_by='claude'或'yully'记录修改方。add_to_conflict_history=True时把旧content移入冲突历史再替换。expires_at=更新时效。memory_type=更新类型。-1或空=不改。"""
 
     if not bucket_id or not bucket_id.strip():
         return "请提供有效的 bucket_id。"
@@ -1005,6 +1200,11 @@ async def trace(
     bucket = await bucket_mgr.get(bucket_id)
     if not bucket:
         return f"未找到记忆桶: {bucket_id}"
+
+    # --- cited=True: trigger touch (activation count +1) ---
+    # --- cited=True: 触发激活计数（实际引用时使用）---
+    if cited:
+        await bucket_mgr.touch(bucket_id)
 
     # --- Collect only fields actually passed / 只收集用户实际传入的字段 ---
     updates = {}
@@ -1028,39 +1228,70 @@ async def trace(
             updates["importance"] = 10  # pinned → lock importance
     if digested in (0, 1):
         updates["digested"] = bool(digested)
+    if treasured in (0, 1):
+        updates["treasured"] = bool(treasured)
+    if expires_at:
+        updates["expires_at"] = expires_at
+    if memory_type:
+        updates["memory_type"] = memory_type
+
+    # --- conflict_history: move old content before replacing ---
+    if content and add_to_conflict_history:
+
+        old_content = bucket.get("content", "")
+        if old_content:
+            updates["conflict_history_add"] = {
+                "timestamp": now_iso(),
+                "content": old_content,
+                "status": "past",
+            }
     if content:
         updates["content"] = content
 
-    if not updates:
+    # --- last_modified_by / last_modified_at ---
+    effective_modifier = modified_by.strip() if modified_by.strip() else "claude"
+    if updates:  # only write modification trail if something actually changed
+
+        updates["last_modified_by"] = effective_modifier
+        updates["last_modified_at"] = now_iso()
+
+    if not updates and not cited:
         return "没有任何字段需要修改。"
 
-    success = await bucket_mgr.update(bucket_id, **updates)
-    if not success:
-        return f"修改失败: {bucket_id}"
+    if updates:
+        success = await bucket_mgr.update(bucket_id, **updates)
+        if not success:
+            return f"修改失败: {bucket_id}"
 
-    # Re-generate embedding if content changed
-    if "content" in updates:
-        try:
-            await embedding_engine.generate_and_store(bucket_id, updates["content"])
-        except Exception:
-            pass
+        # Re-generate embedding if content changed
+        if "content" in updates:
+            try:
+                await embedding_engine.generate_and_store(bucket_id, updates["content"])
+            except Exception:
+                pass
 
-    changed = ", ".join(f"{k}={v}" for k, v in updates.items() if k != "content")
+    changed_parts = []
+    for k, v in updates.items():
+        if k in ("content", "conflict_history_add", "last_modified_by", "last_modified_at"):
+            continue
+        changed_parts.append(f"{k}={v}")
     if "content" in updates:
-        changed += (", content=已替换" if changed else "content=已替换")
-    # Explicit hint about resolved state change semantics
-    # 特别提示 resolved 状态变化的语义
+        changed_parts.append("content=已替换")
+    if "conflict_history_add" in updates:
+        changed_parts.append("旧内容→conflict_history")
+    if cited:
+        changed_parts.append("activation_count+1")
     if "resolved" in updates:
         if updates["resolved"]:
-            changed += " → 已沉底，只在关键词触发时重新浮现"
+            changed_parts.append("→已沉底")
         else:
-            changed += " → 已重新激活，将参与浮现排序"
+            changed_parts.append("→已重新激活")
     if "digested" in updates:
-        if updates["digested"]:
-            changed += " → 已隐藏，保留但不再浮现"
-        else:
-            changed += " → 已取消隐藏，重新参与浮现"
-    return f"已修改记忆桶 {bucket_id}: {changed}"
+        changed_parts.append("→已隐藏" if updates["digested"] else "→已取消隐藏")
+    if "treasured" in updates:
+        changed_parts.append("→已珍藏" if updates["treasured"] else "→已取消珍藏")
+    mod_trail = f" [by:{effective_modifier}]" if updates else ""
+    return f"已修改记忆桶 {bucket_id}: {', '.join(changed_parts)}{mod_trail}"
 
 
 # =============================================================
@@ -1075,11 +1306,25 @@ async def pulse(include_archive: bool = False) -> str:
     except Exception as e:
         return f"获取系统状态失败: {e}"
 
+    graph_stats = graph_engine.get_stats()
+    # --- Letter layer: find most recent letter timestamp ---
+    try:
+        all_buckets_for_pulse = await bucket_mgr.list_all(include_archive=False)
+        letters = [b for b in all_buckets_for_pulse if b["metadata"].get("layer") == "letter"]
+        letters.sort(key=lambda b: b["metadata"].get("created", ""), reverse=True)
+        last_letter = letters[0]["metadata"].get("created", "无") if letters else "无"
+    except Exception:
+        last_letter = "无法获取"
+
     status = (
         f"=== Ombre Brain 记忆系统 ===\n"
         f"固化记忆桶: {stats['permanent_count']} 个\n"
         f"动态记忆桶: {stats['dynamic_count']} 个\n"
         f"归档记忆桶: {stats['archive_count']} 个\n"
+        f"锚定层: {stats.get('anchor_count', 0)} 个\n"
+        f"关系层: {stats.get('relation_count', 0)} 个\n"
+        f"信层: {stats.get('letter_count', 0)} 封 | 最近: {last_letter}\n"
+        f"联想边: {graph_stats['total_edges']} 条 (强边: {graph_stats['strong_edges']} 条)\n"
         f"总存储大小: {stats['total_size_kb']:.1f} KB\n"
         f"衰减引擎: {'运行中' if decay_engine.is_running else '已停止'}\n"
     )
@@ -1257,6 +1502,160 @@ async def dream() -> str:
     final_text = header + "\n---\n".join(parts) + connection_hint + crystal_hint
     await _fire_webhook("dream", {"recent": len(recent), "chars": len(final_text)})
     return final_text
+
+
+# =============================================================
+# Tool 7: write_letter — Write a letter to the letter layer
+# 工具 7：write_letter — 写信，存入信层
+# =============================================================
+@mcp.tool()
+async def write_letter(
+    content: str,
+    author: str = "claude",
+    timestamp: str = "",
+) -> str:
+    """写信存入信层。author='claude'或'yully'。不合并，每封独立保留。纯文本hash去重（只拦完全一样的内容）。"""
+    import hashlib
+
+    if not content or not content.strip():
+        return "信的内容为空，未存储。"
+
+    author = author.strip() or "claude"
+    used_timestamp = timestamp.strip() if timestamp.strip() else None
+
+    # --- Hash dedup: prevent exact duplicate submissions ---
+    content_hash = hashlib.md5(content.encode("utf-8")).hexdigest()
+    try:
+        all_buckets = await bucket_mgr.list_all(include_archive=False)
+        for b in all_buckets:
+            if b["metadata"].get("layer") == "letter" and b["metadata"].get("content_hash") == content_hash:
+                return f"这封信已经存过了（相同内容），未重复存储。[bucket_id:{b['id']}]"
+    except Exception:
+        pass
+
+    bucket_id = await bucket_mgr.create(
+        content=content,
+        tags=[],
+        importance=10,
+        domain=["信"],
+        valence=0.5,
+        arousal=0.3,
+        name=f"信_{author}_{(used_timestamp or '')[:10]}",
+        layer="letter",
+        backdated=used_timestamp or "",
+    )
+    # Store hash in metadata via update
+    await bucket_mgr.update(bucket_id, **{"content_hash": content_hash})
+
+    return f"📬 信已存入信层 → {bucket_id} [作者:{author}]"
+
+
+# =============================================================
+# Tool 8: link — Manually build a memory association edge
+# 工具 8：link — 手动建立两条记忆之间的联想边
+# =============================================================
+@mcp.tool()
+async def link(
+    source_id: str,
+    target_id: str,
+    weight: float = 1.0,
+) -> str:
+    """手动建立两条记忆之间的联想边。weight默认1.0(强连接)。用于明确知道两条记忆有关联时。"""
+    if not source_id or not target_id:
+        return "请提供 source_id 和 target_id。"
+    if source_id == target_id:
+        return "不能对同一条记忆建边。"
+
+    # Verify both buckets exist
+    src = await bucket_mgr.get(source_id)
+    tgt = await bucket_mgr.get(target_id)
+    if not src:
+        return f"未找到记忆桶: {source_id}"
+    if not tgt:
+        return f"未找到记忆桶: {target_id}"
+
+    graph_engine.connect(source_id, target_id, weight=weight, edge_type="manual")
+    src_name = src["metadata"].get("name", source_id)
+    tgt_name = tgt["metadata"].get("name", target_id)
+    return f"🔗 已建立联想边: [{src_name}] ↔ [{tgt_name}] (weight={weight:.1f})"
+
+
+# =============================================================
+# Tool 9: dream_pass — Manual trigger of dream pass graph maintenance
+# 工具 9：dream_pass — 手动触发 dream pass（联想图维护 + 过期清理）
+# =============================================================
+@mcp.tool()
+async def dream_pass() -> str:
+    """手动触发 dream pass：联想边衰减、过期记忆标记、情绪均衡。通常每天由 cron job 自动运行，也可手动调用。"""
+    await decay_engine.ensure_started()
+
+    results = {}
+
+    # --- Step 1 & 2: Edge decay (weak ×0.9, strong ×0.95, delete <0.05) ---
+    try:
+        edge_result = graph_engine.decay_edges()
+        results["edge_decay"] = edge_result
+    except Exception as e:
+        results["edge_decay"] = {"error": str(e)}
+
+    # --- Step 5: Check expires_at on all buckets ---
+    expired_count = 0
+    try:
+        all_buckets = await bucket_mgr.list_all(include_archive=False)
+        now = datetime.now()
+        for b in all_buckets:
+            meta = b.get("metadata", {})
+            if meta.get("resolved", False):
+                continue
+            expires_str = meta.get("expires_at", "")
+            if not expires_str:
+                continue
+            try:
+                exp_dt = datetime.fromisoformat(str(expires_str))
+                if now > exp_dt:
+                    await bucket_mgr.update(b["id"], resolved=True)
+                    expired_count += 1
+            except (ValueError, TypeError):
+                pass
+    except Exception as e:
+        results["expires_check"] = {"error": str(e)}
+    results["expired_resolved"] = expired_count
+
+    # --- Step 4: Emotion equalization among connected memories ---
+    equalized = 0
+    try:
+        all_edges = graph_engine.get_all_edges()
+        for edge in all_edges:
+            if edge["weight"] < 0.5:
+                continue
+            try:
+                src = await bucket_mgr.get(edge["source_id"])
+                tgt = await bucket_mgr.get(edge["target_id"])
+                if not src or not tgt:
+                    continue
+                src_a = float(src["metadata"].get("arousal", 0.3))
+                tgt_a = float(tgt["metadata"].get("arousal", 0.3))
+                if abs(src_a - tgt_a) > 0.2:
+                    nudge = 0.05
+                    new_src_a = src_a + nudge * (tgt_a - src_a)
+                    new_tgt_a = tgt_a + nudge * (src_a - tgt_a)
+                    await bucket_mgr.update(edge["source_id"], arousal=round(new_src_a, 3))
+                    await bucket_mgr.update(edge["target_id"], arousal=round(new_tgt_a, 3))
+                    equalized += 1
+            except Exception:
+                continue
+    except Exception as e:
+        results["emotion_equalization"] = {"error": str(e)}
+    results["emotion_equalized"] = equalized
+
+    graph_stats = graph_engine.get_stats()
+    return (
+        f"=== Dream Pass 完成 ===\n"
+        f"联想边衰减: 删除 {results.get('edge_decay', {}).get('deleted', 0)} 条弱边\n"
+        f"联想图当前: {graph_stats['total_edges']} 条边 (强边: {graph_stats['strong_edges']} 条)\n"
+        f"过期记忆标记: {expired_count} 条\n"
+        f"情绪均衡: {equalized} 对\n"
+    )
 
 
 # =============================================================

@@ -58,6 +58,10 @@ class BucketManager:
         self.dynamic_dir = os.path.join(self.base_dir, "dynamic")
         self.archive_dir = os.path.join(self.base_dir, "archive")
         self.feel_dir = os.path.join(self.base_dir, "feel")
+        # --- New layer directories / 新分层目录 ---
+        self.anchor_dir = os.path.join(self.base_dir, "anchor")
+        self.relation_dir = os.path.join(self.base_dir, "relation")
+        self.letter_dir = os.path.join(self.base_dir, "letter")
         self.fuzzy_threshold = config.get("matching", {}).get("fuzzy_threshold", 50)
         self.max_results = config.get("matching", {}).get("max_results", 5)
 
@@ -102,7 +106,7 @@ class BucketManager:
         self,
         content: str,
         tags: list[str] = None,
-        importance: int = 5,
+        importance: int = 4,
         domain: list[str] = None,
         valence: float = 0.5,
         arousal: float = 0.3,
@@ -110,6 +114,13 @@ class BucketManager:
         name: str = None,
         pinned: bool = False,
         protected: bool = False,
+        layer: str = "event",
+        treasured: bool = False,
+        context: str = "",
+        card: dict = None,
+        expires_at: str = "",
+        memory_type: str = "",
+        backdated: str = "",
     ) -> str:
         """
         Create a new memory bucket, return bucket ID.
@@ -134,6 +145,10 @@ class BucketManager:
         if pinned or protected:
             importance = 10
 
+        # --- Timestamps: backdated support / 时间戳：支持补录旧记忆 ---
+        created_time = backdated.strip() if backdated and backdated.strip() else now_iso()
+        last_active_time = now_iso()
+
         # --- Build YAML frontmatter metadata / 构建元数据 ---
         metadata = {
             "id": bucket_id,
@@ -144,9 +159,22 @@ class BucketManager:
             "arousal": max(0.0, min(1.0, arousal)),
             "importance": max(1, min(10, importance)),
             "type": bucket_type,
-            "created": now_iso(),
-            "last_active": now_iso(),
+            "created": created_time,
+            "last_active": last_active_time,
             "activation_count": 0,
+            # --- New fields (v2) / 第二版新字段 ---
+            "layer": layer,
+            "treasured": treasured,
+            "context": context,
+            "card": card or {},
+            "expires_at": expires_at,
+            "memory_type": memory_type,
+            "conflict_history": [],
+            "last_modified_by": "",
+            "last_modified_at": "",
+            "pending_delete": False,
+            "delete_initiated_by": "",
+            "delete_initiated_at": "",
         }
         if pinned:
             metadata["pinned"] = True
@@ -157,19 +185,27 @@ class BucketManager:
         # --- 组装 Markdown 文件 ---
         post = frontmatter.Post(linked_content, **metadata)
 
-        # --- Choose directory by type + primary domain ---
-        # --- 按类型 + 主题域选择存储目录 ---
+        # --- Choose directory by type / layer + primary domain ---
+        # --- 按类型 / 分层选择存储目录 ---
         if bucket_type == "permanent" or pinned:
             type_dir = self.permanent_dir
             if pinned and bucket_type != "permanent":
                 metadata["type"] = "permanent"
+            primary_domain = sanitize_name(domain[0]) if domain else "未分类"
         elif bucket_type == "feel":
             type_dir = self.feel_dir
+            primary_domain = "沉淀物"
+        elif layer == "anchor":
+            type_dir = self.anchor_dir
+            primary_domain = "anchor"
+        elif layer == "relation":
+            type_dir = self.relation_dir
+            primary_domain = "relation"
+        elif layer == "letter":
+            type_dir = self.letter_dir
+            primary_domain = "letter"
         else:
             type_dir = self.dynamic_dir
-        if bucket_type == "feel":
-            primary_domain = "沉淀物"  # feel subfolder name
-        else:
             primary_domain = sanitize_name(domain[0]) if domain else "未分类"
         target_dir = os.path.join(type_dir, primary_domain)
         os.makedirs(target_dir, exist_ok=True)
@@ -282,6 +318,35 @@ class BucketManager:
             post["digested"] = bool(kwargs["digested"])
         if "model_valence" in kwargs:
             post["model_valence"] = max(0.0, min(1.0, float(kwargs["model_valence"])))
+        # --- New v2 fields ---
+        if "treasured" in kwargs:
+            post["treasured"] = bool(kwargs["treasured"])
+        if "context" in kwargs:
+            post["context"] = str(kwargs["context"])
+        if "card" in kwargs and isinstance(kwargs["card"], dict):
+            post["card"] = kwargs["card"]
+        if "expires_at" in kwargs:
+            post["expires_at"] = str(kwargs["expires_at"])
+        if "memory_type" in kwargs:
+            post["memory_type"] = str(kwargs["memory_type"])
+        if "conflict_history_add" in kwargs:
+            # Append one entry to conflict_history list (never replace)
+            existing = post.get("conflict_history", [])
+            if not isinstance(existing, list):
+                existing = []
+            existing.append(kwargs["conflict_history_add"])
+            post["conflict_history"] = existing
+        if "pending_delete" in kwargs:
+            post["pending_delete"] = bool(kwargs["pending_delete"])
+        if "delete_initiated_by" in kwargs:
+            post["delete_initiated_by"] = str(kwargs["delete_initiated_by"])
+        if "delete_initiated_at" in kwargs:
+            post["delete_initiated_at"] = str(kwargs["delete_initiated_at"])
+        # last_modified_by / last_modified_at are written by caller (trace/server)
+        if "last_modified_by" in kwargs:
+            post["last_modified_by"] = str(kwargs["last_modified_by"])
+        if "last_modified_at" in kwargs:
+            post["last_modified_at"] = str(kwargs["last_modified_at"])
 
         # --- Auto-refresh activation time / 自动刷新激活时间 ---
         post["last_active"] = now_iso()
@@ -627,7 +692,14 @@ class BucketManager:
         """
         buckets = []
 
-        dirs = [self.permanent_dir, self.dynamic_dir, self.feel_dir]
+        dirs = [
+            self.permanent_dir,
+            self.dynamic_dir,
+            self.feel_dir,
+            self.anchor_dir,
+            self.relation_dir,
+            self.letter_dir,
+        ]
         if include_archive:
             dirs.append(self.archive_dir)
 
@@ -659,6 +731,9 @@ class BucketManager:
             "dynamic_count": 0,
             "archive_count": 0,
             "feel_count": 0,
+            "anchor_count": 0,
+            "relation_count": 0,
+            "letter_count": 0,
             "total_size_kb": 0.0,
             "domains": {},
         }
@@ -668,6 +743,9 @@ class BucketManager:
             (self.dynamic_dir, "dynamic_count"),
             (self.archive_dir, "archive_count"),
             (self.feel_dir, "feel_count"),
+            (self.anchor_dir, "anchor_count"),
+            (self.relation_dir, "relation_count"),
+            (self.letter_dir, "letter_count"),
         ]:
             if not os.path.exists(subdir):
                 continue
@@ -741,7 +819,15 @@ class BucketManager:
         """
         if not bucket_id:
             return None
-        for dir_path in [self.permanent_dir, self.dynamic_dir, self.archive_dir, self.feel_dir]:
+        for dir_path in [
+            self.permanent_dir,
+            self.dynamic_dir,
+            self.archive_dir,
+            self.feel_dir,
+            self.anchor_dir,
+            self.relation_dir,
+            self.letter_dir,
+        ]:
             if not os.path.exists(dir_path):
                 continue
             for root, _, files in os.walk(dir_path):

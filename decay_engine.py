@@ -26,6 +26,26 @@ from datetime import datetime
 
 logger = logging.getLogger("ombre_brain.decay")
 
+# importance → days before auto-archive (10-level scale)
+# importance 对应时效天数（十级制）
+_IMPORTANCE_DAYS = {
+    1: 5,
+    2: 7,
+    3: 15,
+    4: 30,
+    5: 60,
+    6: 90,
+    7: 180,
+    8: 365,
+    9: 1095,
+    10: None,  # permanent, never auto-archive
+}
+
+
+def _importance_to_days(importance: int) -> int | None:
+    """Return days before a memory at this importance should auto-archive."""
+    return _IMPORTANCE_DAYS.get(max(1, min(10, importance)), 30)
+
 
 class DecayEngine:
     """
@@ -195,32 +215,52 @@ class DecayEngine:
         for bucket in buckets:
             meta = bucket.get("metadata", {})
 
-            # Skip permanent / pinned / protected / feel buckets
-            # 跳过固化桶、钉选/保护桶和 feel 桶
+            # Skip permanent / pinned / protected / feel / anchor / letter buckets
+            # 跳过固化桶、钉选/保护桶、feel桶、anchor层、letter层
             if meta.get("type") in ("permanent", "feel") or meta.get("pinned") or meta.get("protected"):
+                continue
+            if meta.get("layer") in ("anchor", "letter"):
                 continue
 
             checked += 1
 
-            # --- Auto-resolve: imp≤4 + >30 days old + not resolved → auto resolve ---
-            # --- 自动结案：重要度≤4 + 超过30天 + 未解决 → 自动 resolve ---
+            # --- Check expires_at: mark resolved if past due ---
+            # --- 检查时效性字段：过期则标 resolved ---
+            expires_at_str = meta.get("expires_at", "")
+            if expires_at_str and not meta.get("resolved", False):
+                try:
+                    expires_dt = datetime.fromisoformat(str(expires_at_str))
+                    if datetime.now() > expires_dt:
+                        await self.bucket_mgr.update(bucket["id"], resolved=True)
+                        meta["resolved"] = True
+                        auto_resolved += 1
+                        logger.info(
+                            f"Auto-resolved (expired) / 时效过期自动结案: "
+                            f"{meta.get('name', bucket['id'])} (expires_at={expires_at_str})"
+                        )
+                except (ValueError, TypeError):
+                    pass
+
+            # --- Auto-resolve: importance time mapping ---
+            # --- 自动结案：按 importance 对应时效判断 ---
             if not meta.get("resolved", False):
-                imp = int(meta.get("importance", 5))
+                imp = int(meta.get("importance", 4))
+                threshold_days = _importance_to_days(imp)
                 last_active_str = meta.get("last_active", meta.get("created", ""))
                 try:
                     last_active = datetime.fromisoformat(str(last_active_str))
                     days_since = (datetime.now() - last_active).total_seconds() / 86400
                 except (ValueError, TypeError):
                     days_since = 999
-                if imp <= 4 and days_since > 30:
+                if threshold_days is not None and days_since > threshold_days:
                     try:
                         await self.bucket_mgr.update(bucket["id"], resolved=True)
-                        meta["resolved"] = True  # refresh local meta so resolved_factor applies this cycle
+                        meta["resolved"] = True
                         auto_resolved += 1
                         logger.info(
                             f"Auto-resolved / 自动结案: "
                             f"{meta.get('name', bucket['id'])} "
-                            f"(imp={imp}, days={days_since:.0f})"
+                            f"(imp={imp}, days={days_since:.0f}, threshold={threshold_days})"
                         )
                     except Exception as e:
                         logger.warning(f"Auto-resolve failed / 自动结案失败: {e}")
@@ -235,6 +275,11 @@ class DecayEngine:
                 continue
 
             lowest_score = min(lowest_score, score)
+
+            # --- treasured buckets: never auto-archive (can still decay, just stay) ---
+            # --- treasured 桶：跳过自动归档步骤（权重照常衰减，但不归档）---
+            if meta.get("treasured", False):
+                continue
 
             # --- Below threshold → archive (simulate forgetting) ---
             # --- 低于阈值 → 归档（模拟遗忘）---
