@@ -97,6 +97,16 @@ class BucketManager:
         self.embedding_engine = embedding_engine
 
     # ---------------------------------------------------------
+    # Helper: treat None / "" / whitespace-only as "expires_at not set"
+    # ---------------------------------------------------------
+    @staticmethod
+    def _is_empty_expires(val) -> bool:
+        """Return True if val represents an unset/empty expires_at."""
+        if val is None:
+            return True
+        return not str(val).strip()
+
+    # ---------------------------------------------------------
     # Create a new bucket
     # 创建新桶
     # Write content and metadata into a .md file
@@ -130,6 +140,12 @@ class BucketManager:
         Importance is locked to 10 for pinned/protected buckets.
         pinned/protected 桶不参与合并与衰减，importance 强制锁定为 10。
         """
+        # --- treasured + expires_at conflict guard ---
+        if treasured and not BucketManager._is_empty_expires(expires_at):
+            raise ValueError(
+                "treasured buckets cannot have expires_at, they are permanent by definition"
+            )
+
         bucket_id = generate_bucket_id()
         bucket_name = sanitize_name(name) if name else bucket_id
         # feel buckets are allowed to have empty domain; others default to ["未分类"]
@@ -286,6 +302,23 @@ class BucketManager:
         except Exception as e:
             logger.warning(f"Failed to load bucket for update / 加载桶失败: {file_path}: {e}")
             return False
+
+        # --- treasured + expires_at conflict guard ---
+        incoming_treasured = kwargs.get("treasured")
+        incoming_expires = kwargs.get("expires_at")
+        existing_treasured = post.get("treasured", False)
+        existing_expires = post.get("expires_at", "")
+
+        # Case A: caller sets treasured=True but bucket already has a non-empty expires_at
+        if incoming_treasured is True and not BucketManager._is_empty_expires(existing_expires):
+            raise ValueError(
+                "bucket already has expires_at; clear it first via update(expires_at='') before setting treasured=True"
+            )
+        # Case B: caller sets a non-empty expires_at but bucket is already treasured
+        if incoming_expires is not None and not BucketManager._is_empty_expires(incoming_expires) and existing_treasured:
+            raise ValueError(
+                "bucket is treasured (permanent); clear treasured first via update(treasured=False) before setting expires_at"
+            )
 
         # --- Pinned/protected buckets: lock importance to 10, ignore importance changes ---
         # --- 钉选/保护桶：importance 不可修改，强制保持 10 ---
