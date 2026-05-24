@@ -27,7 +27,3 @@ httpx>=0.27.0
 # 向量相似度计算 (导入模式/聚类)
 numpy>=1.24.0
 scikit-learn>=1.2.0
-
-# 本地向量模型 (dream pass 语义发现 + 存入去重 / P4-P5)
-# 首次 docker build 时自动下载 paraphrase-multilingual-MiniLM-L12-v2 (~400MB)
-sentence-transformers>=2.2.0
